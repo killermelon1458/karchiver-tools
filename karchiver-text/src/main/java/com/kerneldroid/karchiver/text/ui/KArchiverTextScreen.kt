@@ -271,7 +271,8 @@ fun KArchiverTextScreen(
                 text = "",
                 originalText = "",
                 charsetName = "UTF-8",
-                lineEnding = LineEnding.LF
+                lineEnding = LineEnding.LF,
+                baseline = TextSessionStore.newBaseline(source.sessionKey)
             ).also { TextSessionStore.put(it) }
             activeSessionKey = session.key
             currentSession = session
@@ -349,7 +350,8 @@ fun KArchiverTextScreen(
                         hasBom = doc.bomLength > 0 && doc.charsetName.equals("UTF-8", ignoreCase = true),
                         isEncryptedArchive = (doc.source as? TextDocumentSource.ArchiveEntry)?.isEncrypted == true ||
                             passwordChars != null,
-                        sourceModifiedMillis = doc.lastModifiedMillis
+                        sourceModifiedMillis = doc.lastModifiedMillis,
+                        baseline = TextSessionStore.newBaseline(source.sessionKey)
                     )
                     TextSessionStore.put(session)
                     viewModel.sessionLoadedInVm = true
@@ -484,25 +486,42 @@ fun KArchiverTextScreen(
             showSaveAsDialog = true
             return
         }
+        if (!TextSessionStore.tryBeginSave(s.key, s.baseline)) {
+            scope.launch {
+                snackbar.showSnackbar(
+                    resources.getString(R.string.kt_save_failed, resources.getString(R.string.kt_save_stale_view))
+                )
+            }
+            return
+        }
         saving = true
         scope.launch {
-            val outText = if (s.lineEnding == LineEnding.CRLF) {
-                s.text.replace("\n", "\r\n")
-            } else {
-                s.text
-            }
-            val bytes = encodeTextWithBom(outText, s.charsetName, s.hasBom)
-            val pw = TextSessionStore.passwordCopy(s.key)
+            var saved = false
+            var newBaseline: Long? = null
             val res = try {
-                b.saveDocument(s.source, bytes, pw)
+                val outText = if (s.lineEnding == LineEnding.CRLF) {
+                    s.text.replace("\n", "\r\n")
+                } else {
+                    s.text
+                }
+                val bytes = encodeTextWithBom(outText, s.charsetName, s.hasBom)
+                val pw = TextSessionStore.passwordCopy(s.key)
+                val result = try {
+                    b.saveDocument(s.source, bytes, pw)
+                } finally {
+                    bytes.fill(0)
+                    pw?.fill('\u0000')
+                }
+                saved = result.isSuccess
+                result
             } finally {
-                bytes.fill(0)
-                pw?.fill('\u0000')
+                newBaseline = TextSessionStore.finishSave(s.key, saved)
             }
             saving = false
             res.onSuccess { newMode ->
                 val newModMillis = b.getSourceModifiedMillis(s.source)
                 val updated = s.copy(
+                    baseline = newBaseline ?: s.baseline,
                     originalText = s.text,
                     originalCharsetName = s.charsetName,
                     originalLineEnding = s.lineEnding,
@@ -558,6 +577,7 @@ fun KArchiverTextScreen(
             res.onSuccess { local ->
                 val modMillis = b.getSourceModifiedMillis(local)
                 val updated = s.copy(
+                    baseline = TextSessionStore.newBaseline(local.sessionKey),
                     key = local.sessionKey,
                     source = local,
                     accessMode = local.accessMode,
