@@ -113,6 +113,7 @@ import com.kerneldroid.karchiver.text.theme.LocalTextAppearance
 import java.nio.charset.Charset
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -387,6 +388,21 @@ fun KArchiverTextScreen(
         }
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.completedSave.collect { done ->
+            val cs = currentSession ?: return@collect
+            if (done == null || cs.key != done.key || cs.baseline != done.fromBaseline) return@collect
+            val updated = cs.copy(
+                baseline = done.baseline,
+                originalText = done.saved.originalText,
+                originalCharsetName = done.saved.originalCharsetName,
+                originalLineEnding = done.saved.originalLineEnding
+            )
+            TextSessionStore.put(updated)
+            currentSession = updated
+        }
+    }
+
     LaunchedEffect(initialSource) {
         if (initialSource == null) {
             viewModel.consumeInitialPassword()?.fill('\u0000')
@@ -504,6 +520,9 @@ fun KArchiverTextScreen(
         saving = true
         scope.launch {
             var saved = false
+            // Cleared only when the backend returned a failure; a save interrupted before the
+            // backend returned may have written, so every other view still moves off this baseline.
+            var mayHaveWritten = true
             var newBaseline: Long? = null
             val res = try {
                 val outText = if (s.lineEnding == LineEnding.CRLF) {
@@ -514,15 +533,31 @@ fun KArchiverTextScreen(
                 val bytes = encodeTextWithBom(outText, s.charsetName, s.hasBom)
                 val pw = TextSessionStore.passwordCopy(s.key)
                 val result = try {
-                    b.saveDocument(s.source, bytes, pw)
+                    // Finish the save even if this view's activity is recreated meanwhile.
+                    withContext(NonCancellable) { b.saveDocument(s.source, bytes, pw) }
                 } finally {
                     bytes.fill(0)
                     pw?.fill('\u0000')
                 }
                 saved = result.isSuccess
+                mayHaveWritten = saved
                 result
             } finally {
-                newBaseline = TextSessionStore.finishSave(s.key, saved)
+                newBaseline = TextSessionStore.finishSave(s.key, mayHaveWritten)
+                if (saved && newBaseline != null) {
+                    // Reaches this view even if its activity was recreated during the save.
+                    viewModel.completedSave.value = KArchiverTextViewModel.SaveCompletion(
+                        s.key,
+                        s.baseline,
+                        newBaseline!!,
+                        s.copy(
+                            baseline = newBaseline!!,
+                            originalText = s.text,
+                            originalCharsetName = s.charsetName,
+                            originalLineEnding = s.lineEnding
+                        )
+                    )
+                }
             }
             saving = false
             res.onSuccess { newMode ->

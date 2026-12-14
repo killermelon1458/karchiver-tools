@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import com.kerneldroid.karchiver.text.api.TextDocumentSource
 import com.kerneldroid.karchiver.text.api.TextEditorSession
 import com.kerneldroid.karchiver.text.api.TextSessionStore
+import kotlinx.coroutines.flow.MutableStateFlow
 
 internal data class UndoPatch(
     val offset: Int,
@@ -31,6 +32,11 @@ class KArchiverTextViewModel : ViewModel() {
      * than taking whichever view last wrote to the shared [TextSessionStore].
      */
     internal var viewSession: TextEditorSession? = null
+
+    /** A save that finished; applied by whichever composition of this view is current. */
+    internal class SaveCompletion(val key: String, val fromBaseline: Long, val baseline: Long, val saved: TextEditorSession)
+
+    internal val completedSave = MutableStateFlow<SaveCompletion?>(null)
 
     internal val undoStack = mutableStateListOf<UndoPatch>()
     internal val redoStack = mutableStateListOf<UndoPatch>()
