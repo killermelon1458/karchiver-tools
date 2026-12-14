@@ -65,7 +65,6 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.focus.onFocusChanged
@@ -202,13 +201,16 @@ fun KArchiverTextScreen(
     val prefs = remember(context) { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
     var activeSessionKey by remember { mutableStateOf(initialSource?.sessionKey) }
-    val ownedAtEntry = remember { viewModel.viewSession }
+    val ownedAtEntry = remember { viewModel.retainedView.session }
     fun restoredSession(key: String?): TextEditorSession? =
-        key?.let { k -> viewModel.viewSession?.takeIf { it.key == k } }
+        key?.let { k -> viewModel.retainedView.session?.takeIf { it.key == k } }
     var currentSession by remember(activeSessionKey) {
         mutableStateOf(restoredSession(activeSessionKey))
     }
-    SideEffect { viewModel.viewSession = currentSession }
+    fun ownSession(session: TextEditorSession?) {
+        viewModel.retainedView.publish(session)
+        currentSession = session
+    }
     var loading by remember { mutableStateOf(initialSource != null && currentSession == null) }
     var savingAs by remember { mutableStateOf(false) }
     val savePending by viewModel.saveOperation.pending.collectAsState()
@@ -292,7 +294,7 @@ fun KArchiverTextScreen(
                 baseline = TextSessionStore.newBaseline(source.sessionKey)
             ).also { TextSessionStore.put(it) }
             activeSessionKey = session.key
-            currentSession = session
+            ownSession(session)
             fieldValue = TextFieldValue(
                 text = session.text,
                 selection = TextRange(
@@ -328,7 +330,7 @@ fun KArchiverTextScreen(
                         }
                         viewModel.sessionLoadedInVm = true
                         activeSessionKey = existing.key
-                        currentSession = existing
+                        ownSession(existing)
                         fieldValue = TextFieldValue(
                             text = existing.text,
                             selection = TextRange(
@@ -388,7 +390,7 @@ fun KArchiverTextScreen(
                     TextSessionStore.put(session)
                     viewModel.sessionLoadedInVm = true
                     activeSessionKey = session.key
-                    currentSession = session
+                    ownSession(session)
                     fieldValue = TextFieldValue(normalized)
                     passwordError = null
                     undoStack.clear()
@@ -420,24 +422,14 @@ fun KArchiverTextScreen(
             if (pending == null) return@collect
             val done = viewModel.saveOperation.consume() ?: return@collect
             val saved = done.session
-            val cs = currentSession
-            val mine = cs != null && cs.key == saved.key && cs.baseline == saved.baseline
-            if (mine) {
-                val updated = done.result.fold(
-                    onSuccess = { newMode ->
-                        cs!!.copy(
-                            baseline = done.baseline,
-                            originalText = saved.text,
-                            originalCharsetName = saved.charsetName,
-                            originalLineEnding = saved.lineEnding,
-                            accessMode = newMode,
-                            sourceModifiedMillis = done.modifiedMillis,
-                            updatedAtMillis = System.currentTimeMillis()
-                        )
-                    },
-                    onFailure = { cs!!.copy(baseline = done.baseline) }
-                )
-                TextSessionStore.put(updated)
+            val updated = viewModel.retainedView.applyOutcome(done)
+            val mine = updated != null
+            if (updated != null) {
+                if (viewModel.retainedView.closeRequested) {
+                    TextSessionStore.remove(saved.key)
+                } else {
+                    TextSessionStore.put(updated)
+                }
                 currentSession = updated
             }
             done.result.onSuccess {
@@ -448,9 +440,8 @@ fun KArchiverTextScreen(
                 passwordError = null
                 snackbar.showSnackbar(done.notice ?: resources.getString(R.string.kt_saved))
                 if (done.closeAfter) {
-                    TextSessionStore.remove(saved.key)
                     activeSessionKey = null
-                    currentSession = null
+                    ownSession(null)
                     onExit()
                 }
             }.onFailure { err ->
@@ -474,7 +465,7 @@ fun KArchiverTextScreen(
     }
 
     LaunchedEffect(initialSource) {
-        if (initialSource == null) {
+        if (initialSource == null || viewModel.retainedView.closeRequested) {
             viewModel.consumeInitialPassword()?.fill('\u0000')
             onExit()
         } else if (ownedAtEntry?.key == initialSource.sessionKey) {
@@ -535,7 +526,7 @@ fun KArchiverTextScreen(
             updatedAtMillis = System.currentTimeMillis()
         )
         TextSessionStore.put(updated)
-        currentSession = updated
+        ownSession(updated)
     }
 
     fun performUndo() {
@@ -635,7 +626,7 @@ fun KArchiverTextScreen(
                 TextSessionStore.put(updated)
                 viewModel.resolvedSource = local
                 activeSessionKey = updated.key
-                currentSession = updated
+                ownSession(updated)
                 snackbar.showSnackbar(resources.getString(R.string.kt_saved))
             }.onFailure { err ->
                 snackbar.showSnackbar(resources.getString(R.string.kt_save_failed, err.message.orEmpty()))
@@ -657,7 +648,7 @@ fun KArchiverTextScreen(
             else -> {
                 TextSessionStore.remove(s.key)
                 activeSessionKey = null
-                currentSession = null
+                ownSession(null)
                 onExit()
             }
         }
@@ -1216,7 +1207,7 @@ fun KArchiverTextScreen(
                             showUnsavedDialog = false
                             TextSessionStore.remove(session.key)
                             activeSessionKey = null
-                            currentSession = null
+                            ownSession(null)
                             onExit()
                         }
                     ) {
@@ -1321,7 +1312,7 @@ fun KArchiverTextScreen(
                                 onClick = {
                                     val updated = session.copy(format = fmt)
                                     TextSessionStore.put(updated)
-                                    currentSession = updated
+                                    ownSession(updated)
                                     if (!fmt.supportsPreview && viewModel.previewMode) {
                                         viewModel.previewMode = false
                                     }
@@ -1443,7 +1434,7 @@ fun KArchiverTextScreen(
                                                 undoStack.clear()
                                                 redoStack.clear()
                                                 TextSessionStore.put(updated)
-                                                currentSession = updated
+                                                ownSession(updated)
                                                 fieldValue = TextFieldValue(reDecoded)
                                             }.onFailure { err ->
                                                 snackbar.showSnackbar(err.message ?: "Error")
@@ -1452,7 +1443,7 @@ fun KArchiverTextScreen(
                                     } else if (!session.accessMode.isReadOnly) {
                                         val updated = session.copy(charsetName = cs)
                                         TextSessionStore.put(updated)
-                                        currentSession = updated
+                                        ownSession(updated)
                                     }
                                 },
                                 label = { Text(cs) }
@@ -1474,7 +1465,7 @@ fun KArchiverTextScreen(
                                     if (!session.accessMode.isReadOnly) {
                                         val updated = session.copy(lineEnding = le)
                                         TextSessionStore.put(updated)
-                                        currentSession = updated
+                                        ownSession(updated)
                                     }
                                 },
                                 label = { Text(le.label) }

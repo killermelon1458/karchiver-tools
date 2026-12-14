@@ -8,7 +8,6 @@ import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.kerneldroid.karchiver.text.api.TextDocumentSource
-import com.kerneldroid.karchiver.text.api.TextEditorSession
 import com.kerneldroid.karchiver.text.api.TextSessionStore
 
 internal data class UndoPatch(
@@ -27,7 +26,7 @@ class KArchiverTextViewModel : ViewModel() {
     var archiveSaved: Boolean = false
     var sessionLoadedInVm: Boolean = false
 
-    internal var viewSession: TextEditorSession? = null
+    internal val retainedView = RetainedEditorView()
 
     internal val saveOperation = TextSaveOperation(viewModelScope)
 

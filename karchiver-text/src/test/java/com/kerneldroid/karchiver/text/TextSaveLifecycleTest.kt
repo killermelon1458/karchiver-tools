@@ -9,6 +9,7 @@ import com.kerneldroid.karchiver.text.api.TextDocumentSource
 import com.kerneldroid.karchiver.text.api.TextEditorSession
 import com.kerneldroid.karchiver.text.api.TextFormat
 import com.kerneldroid.karchiver.text.api.TextSessionStore
+import com.kerneldroid.karchiver.text.ui.RetainedEditorView
 import com.kerneldroid.karchiver.text.ui.TextSaveOperation
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -245,5 +246,67 @@ class TextSaveLifecycleTest {
         val done = awaitOutcome(op)
         assertTrue(done.isArchiveSave)
         assertEquals(1, reported.get())
+    }
+
+    @Test
+    fun publishedDraftIsWhatARecreatedViewRestores() {
+        val retained = RetainedEditorView()
+        val loaded = session("base", TextSessionStore.newBaseline(key))
+        retained.publish(loaded)
+        val draft = loaded.copy(text = "draft typed just before recreation", cursorStart = 5, cursorEnd = 5)
+        retained.publish(draft)
+
+        val restored = retained.session
+        assertEquals(draft, restored)
+        assertEquals(loaded.baseline, restored!!.baseline)
+        assertFalse(retained.closeRequested)
+    }
+
+    @Test
+    fun matchingOutcomeIsRetainedWhenConsumedAndForeignOutcomesAreNot() {
+        val backend = SyntheticBackend("base").apply { gate = CompletableDeferred() }
+        val op = TextSaveOperation(scope)
+        val retained = RetainedEditorView()
+        val view = session("saved text", TextSessionStore.newBaseline(key))
+        retained.publish(view)
+        assertTrue(save(op, backend, view))
+        runBlocking { withTimeout(5_000) { backend.saveStarted.await() } }
+        retained.publish(view.copy(text = "typed while saving"))
+        backend.gate!!.complete(Unit)
+        val done = awaitOutcome(op)
+
+        val updated = retained.applyOutcome(done)
+        assertNotNull(updated)
+        val restored = retained.session!!
+        assertEquals(done.baseline, restored.baseline)
+        assertEquals("typed while saving", restored.text)
+        assertEquals("saved text", restored.originalText)
+        assertNull("delivered once", op.consume())
+        assertNull("applied once", retained.applyOutcome(done))
+
+        val foreign = RetainedEditorView().apply { publish(view.copy(key = "$key-other")) }
+        assertNull(foreign.applyOutcome(done))
+        assertEquals("$key-other", foreign.session!!.key)
+
+        assertTrue("the restored generation can save", save(op, backend, restored))
+        assertTrue(awaitOutcome(op).result.isSuccess)
+    }
+
+    @Test
+    fun saveAndCloseIntentIsRetainedWhenTheOutcomeIsApplied() {
+        val op = TextSaveOperation(scope)
+        val failing = SyntheticBackend("base").apply { writeThenFail = IllegalStateException("io") }
+        val retained = RetainedEditorView()
+        val view = session("close me", TextSessionStore.newBaseline(key))
+        retained.publish(view)
+        assertTrue(op.start(failing, view, view.text.toByteArray(), null, closeAfter = true))
+        val failed = awaitOutcome(op)
+        assertNotNull(retained.applyOutcome(failed))
+        assertFalse("a failed save does not close", retained.closeRequested)
+
+        val retry = retained.session!!
+        assertTrue(op.start(SyntheticBackend("base"), retry, retry.text.toByteArray(), null, closeAfter = true))
+        assertNotNull(retained.applyOutcome(awaitOutcome(op)))
+        assertTrue(retained.closeRequested)
     }
 }
