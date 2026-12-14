@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModel
 import com.kerneldroid.karchiver.text.api.TextDocumentSource
+import com.kerneldroid.karchiver.text.api.TextEditorSession
 import com.kerneldroid.karchiver.text.api.TextSessionStore
 
 internal data class UndoPatch(
@@ -24,6 +25,12 @@ class KArchiverTextViewModel : ViewModel() {
     private var initialPassword: CharArray? = null
     var archiveSaved: Boolean = false
     var sessionLoadedInVm: Boolean = false
+
+    /**
+     * This view's own session, so a recreated activity keeps its text and save baseline rather
+     * than taking whichever view last wrote to the shared [TextSessionStore].
+     */
+    internal var viewSession: TextEditorSession? = null
 
     internal val undoStack = mutableStateListOf<UndoPatch>()
     internal val redoStack = mutableStateListOf<UndoPatch>()

@@ -65,6 +65,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -196,9 +197,12 @@ fun KArchiverTextScreen(
     val prefs = remember(context) { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
     var activeSessionKey by remember { mutableStateOf(initialSource?.sessionKey) }
+    fun restoredSession(key: String?): TextEditorSession? =
+        key?.let { k -> viewModel.viewSession?.takeIf { it.key == k } ?: TextSessionStore.get(k) }
     var currentSession by remember(activeSessionKey) {
-        mutableStateOf(activeSessionKey?.let { TextSessionStore.get(it) })
+        mutableStateOf(restoredSession(activeSessionKey))
     }
+    SideEffect { viewModel.viewSession = currentSession }
     var loading by remember { mutableStateOf(initialSource != null && currentSession == null) }
     var saving by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
@@ -227,7 +231,7 @@ fun KArchiverTextScreen(
     var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
 
     var fieldValue by remember(activeSessionKey) {
-        val s = activeSessionKey?.let { TextSessionStore.get(it) }
+        val s = restoredSession(activeSessionKey)
         mutableStateOf(
             TextFieldValue(
                 text = s?.text.orEmpty(),
@@ -387,6 +391,9 @@ fun KArchiverTextScreen(
         if (initialSource == null) {
             viewModel.consumeInitialPassword()?.fill('\u0000')
             onExit()
+        } else if (viewModel.viewSession?.key == initialSource.sessionKey) {
+            // A recreated activity keeps the document this view already had open.
+            viewModel.consumeInitialPassword()?.fill('\u0000')
         } else {
             openSource(initialSource, viewModel.consumeInitialPassword())
         }
