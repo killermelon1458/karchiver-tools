@@ -198,8 +198,9 @@ fun KArchiverTextScreen(
     val prefs = remember(context) { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
     var activeSessionKey by remember { mutableStateOf(initialSource?.sessionKey) }
+    val ownedAtEntry = remember { viewModel.viewSession }
     fun restoredSession(key: String?): TextEditorSession? =
-        key?.let { k -> viewModel.viewSession?.takeIf { it.key == k } ?: TextSessionStore.get(k) }
+        key?.let { k -> viewModel.viewSession?.takeIf { it.key == k } }
     var currentSession by remember(activeSessionKey) {
         mutableStateOf(restoredSession(activeSessionKey))
     }
@@ -407,8 +408,7 @@ fun KArchiverTextScreen(
         if (initialSource == null) {
             viewModel.consumeInitialPassword()?.fill('\u0000')
             onExit()
-        } else if (viewModel.viewSession?.key == initialSource.sessionKey) {
-            // A recreated activity keeps the document this view already had open.
+        } else if (ownedAtEntry?.key == initialSource.sessionKey) {
             viewModel.consumeInitialPassword()?.fill('\u0000')
         } else {
             openSource(initialSource, viewModel.consumeInitialPassword())
