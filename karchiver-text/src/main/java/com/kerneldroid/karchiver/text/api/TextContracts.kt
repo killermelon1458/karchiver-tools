@@ -148,7 +148,6 @@ data class TextEditorSession(
     val isEncryptedArchive: Boolean = false,
     val sourceModifiedMillis: Long = 0L,
     val updatedAtMillis: Long = System.currentTimeMillis(),
-    /** The on-disk baseline this view's edits are based on; see [TextSessionStore.tryBeginSave]. */
     val baseline: Long = 0L
 ) {
     val isDirty: Boolean
@@ -180,7 +179,7 @@ object TextSessionStore {
 
     private val sessions = ConcurrentHashMap<String, TextEditorSession>()
     private val baselines = HashMap<String, Long>()
-    private val savesInProgress = HashSet<String>()
+    private val savesInProgress = HashMap<String, Long>()
     private var lastBaseline = 0L
     private val passwords = ConcurrentHashMap<String, PasswordEntry>()
     private val _sessionList = MutableStateFlow<List<TextEditorSession>>(emptyList())
@@ -194,31 +193,29 @@ object TextSessionStore {
         publish()
     }
 
-    /**
-     * Starts a new baseline for [key] after its document was loaded from disk. Editor views of the
-     * same document can hold separate session snapshots; a view whose snapshot carries an older
-     * baseline can no longer save over the document.
-     */
     fun newBaseline(key: String): Long = synchronized(baselines) {
         lastBaseline += 1
         baselines[key] = lastBaseline
         lastBaseline
     }
 
-    /**
-     * Claims the save of [key] for a view whose snapshot has [baseline]. Fails if another view saved
-     * or reloaded the document since, or is saving it now. Pair with [finishSave].
-     */
-    fun tryBeginSave(key: String, baseline: Long): Boolean = synchronized(baselines) {
-        if (baselines[key] != baseline || key in savesInProgress) return false
-        savesInProgress += key
-        true
+    fun loadTicket(key: String): Long = synchronized(baselines) { baselines[key] ?: 0L }
+
+    fun completeLoad(key: String, ticket: Long): Long? = synchronized(baselines) {
+        if (key in savesInProgress || (baselines[key] ?: 0L) != ticket) null else newBaseline(key)
     }
 
-    /** Ends a save claimed by [tryBeginSave]; returns the new baseline if the document was saved. */
-    fun finishSave(key: String, saved: Boolean): Long? = synchronized(baselines) {
-        savesInProgress -= key
-        if (saved) newBaseline(key) else null
+    fun tryBeginSave(key: String, baseline: Long): Long? = synchronized(baselines) {
+        if (baselines[key] != baseline || key in savesInProgress) return null
+        lastBaseline += 1
+        savesInProgress[key] = lastBaseline
+        lastBaseline
+    }
+
+    fun finishSave(key: String, claim: Long): Long? = synchronized(baselines) {
+        if (savesInProgress[key] != claim) return null
+        savesInProgress.remove(key)
+        newBaseline(key)
     }
 
     fun hasPassword(key: String): Boolean {

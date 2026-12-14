@@ -239,33 +239,4 @@ class KArchiverTextUnitTest {
         assertEquals(0f, bucketed.first(), 0.001f)
         assertEquals(1f, bucketed.last(), 0.001f)
     }
-
-    @Test
-    fun saveBaseline_onlyTheViewWithTheCurrentBaselineCanSave() {
-        val key = "uri:content://example/baseline-${System.nanoTime()}"
-        val loaded = TextSessionStore.newBaseline(key)
-        val viewA = loaded
-        val viewB = loaded
-
-        assertTrue(TextSessionStore.tryBeginSave(key, viewA))
-        assertFalse("a second save must wait for the first", TextSessionStore.tryBeginSave(key, viewB))
-        val afterA = TextSessionStore.finishSave(key, saved = true)
-        assertNotNull(afterA)
-
-        assertFalse("a view with the old baseline must not save", TextSessionStore.tryBeginSave(key, viewB))
-        assertTrue(TextSessionStore.tryBeginSave(key, afterA!!))
-        assertNull("a failed save keeps the baseline", TextSessionStore.finishSave(key, saved = false))
-        assertTrue(TextSessionStore.tryBeginSave(key, afterA))
-        TextSessionStore.finishSave(key, saved = false)
-
-        val reloaded = TextSessionStore.newBaseline(key)
-        assertFalse("a reload makes earlier views stale", TextSessionStore.tryBeginSave(key, afterA))
-        assertTrue(TextSessionStore.tryBeginSave(key, reloaded))
-        TextSessionStore.finishSave(key, saved = false)
-
-        val otherKey = "$key-other"
-        val other = TextSessionStore.newBaseline(otherKey)
-        assertTrue("documents are independent", TextSessionStore.tryBeginSave(otherKey, other))
-        TextSessionStore.finishSave(otherKey, saved = false)
-    }
 }

@@ -66,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -99,6 +100,7 @@ import androidx.compose.ui.unit.sp
 import com.kerneldroid.karchiver.text.R
 import com.kerneldroid.karchiver.text.api.KArchiverTextRuntime
 import com.kerneldroid.karchiver.text.api.LineEnding
+import com.kerneldroid.karchiver.text.api.LoadedTextDocument
 import com.kerneldroid.karchiver.text.api.TextAccessMode
 import com.kerneldroid.karchiver.text.api.TextDocumentSource
 import com.kerneldroid.karchiver.text.api.TextEditorSession
@@ -113,7 +115,7 @@ import com.kerneldroid.karchiver.text.theme.LocalTextAppearance
 import java.nio.charset.Charset
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -125,6 +127,8 @@ private const val MAX_UNDO_STEPS = 200
 private const val MAX_UNDO_DELTA_CHARS = 2_000_000
 private const val UNDO_COALESCE_WINDOW_MS = 800L
 private const val MAX_SEARCH_MATCHES = 2_000
+private const val LOAD_ATTEMPTS = 20
+private const val LOAD_RETRY_DELAY_MS = 250L
 private const val PREFS_NAME = "karchiver_text_prefs"
 private const val PREF_LINE_NUMBERS = "show_line_numbers"
 private const val PREF_WORD_WRAP = "word_wrap"
@@ -206,7 +210,10 @@ fun KArchiverTextScreen(
     }
     SideEffect { viewModel.viewSession = currentSession }
     var loading by remember { mutableStateOf(initialSource != null && currentSession == null) }
-    var saving by remember { mutableStateOf(false) }
+    var savingAs by remember { mutableStateOf(false) }
+    val savePending by viewModel.saveOperation.pending.collectAsState()
+    val saveOutcome by viewModel.saveOperation.outcome.collectAsState()
+    val saving = savingAs || savePending != null || saveOutcome != null
     var loadError by remember { mutableStateOf<String?>(null) }
 
     var pendingPasswordAction by remember { mutableStateOf<Pair<TextDocumentSource, PendingPasswordAction>?>(null) }
@@ -266,6 +273,10 @@ fun KArchiverTextScreen(
         forceReload: Boolean = false,
         fromPasswordPrompt: Boolean = false
     ) {
+        if (viewModel.saveOperation.isBusy) {
+            passwordChars?.fill('\u0000')
+            return
+        }
         if (source is TextDocumentSource.Scratch) {
             passwordChars?.fill('\u0000')
             val existing = TextSessionStore.get(source.sessionKey)
@@ -331,8 +342,23 @@ fun KArchiverTextScreen(
                     }
                 }
 
-                val res = b.loadDocument(source, passwordChars)
+                var res: Result<LoadedTextDocument>
+                var installed: Long? = null
+                var attempts = 0
+                do {
+                    if (attempts > 0) delay(LOAD_RETRY_DELAY_MS)
+                    val ticket = TextSessionStore.loadTicket(source.sessionKey)
+                    res = b.loadDocument(source, passwordChars)
+                    val doc = res.getOrNull() ?: break
+                    installed = TextSessionStore.completeLoad(source.sessionKey, ticket)
+                    if (installed == null) doc.bytes.fill(0)
+                    attempts++
+                } while (installed == null && attempts < LOAD_ATTEMPTS)
                 loading = false
+                if (res.isSuccess && installed == null) {
+                    loadError = "Document changed while loading"
+                    return@launch
+                }
                 res.onSuccess { doc ->
                     val normalized = try {
                         val charset = runCatching { Charset.forName(doc.charsetName) }.getOrElse { Charsets.UTF_8 }
@@ -357,7 +383,7 @@ fun KArchiverTextScreen(
                         isEncryptedArchive = (doc.source as? TextDocumentSource.ArchiveEntry)?.isEncrypted == true ||
                             passwordChars != null,
                         sourceModifiedMillis = doc.lastModifiedMillis,
-                        baseline = TextSessionStore.newBaseline(source.sessionKey)
+                        baseline = installed!!
                     )
                     TextSessionStore.put(session)
                     viewModel.sessionLoadedInVm = true
@@ -390,17 +416,60 @@ fun KArchiverTextScreen(
     }
 
     LaunchedEffect(Unit) {
-        viewModel.completedSave.collect { done ->
-            val cs = currentSession ?: return@collect
-            if (done == null || cs.key != done.key || cs.baseline != done.fromBaseline) return@collect
-            val updated = cs.copy(
-                baseline = done.baseline,
-                originalText = done.saved.originalText,
-                originalCharsetName = done.saved.originalCharsetName,
-                originalLineEnding = done.saved.originalLineEnding
-            )
-            TextSessionStore.put(updated)
-            currentSession = updated
+        viewModel.saveOperation.outcome.collect { pending ->
+            if (pending == null) return@collect
+            val done = viewModel.saveOperation.consume() ?: return@collect
+            val saved = done.session
+            val cs = currentSession
+            val mine = cs != null && cs.key == saved.key && cs.baseline == saved.baseline
+            if (mine) {
+                val updated = done.result.fold(
+                    onSuccess = { newMode ->
+                        cs!!.copy(
+                            baseline = done.baseline,
+                            originalText = saved.text,
+                            originalCharsetName = saved.charsetName,
+                            originalLineEnding = saved.lineEnding,
+                            accessMode = newMode,
+                            sourceModifiedMillis = done.modifiedMillis,
+                            updatedAtMillis = System.currentTimeMillis()
+                        )
+                    },
+                    onFailure = { cs!!.copy(baseline = done.baseline) }
+                )
+                TextSessionStore.put(updated)
+                currentSession = updated
+            }
+            done.result.onSuccess {
+                if (done.isArchiveSave) {
+                    onArchiveSaved()
+                }
+                if (!mine) return@onSuccess
+                passwordError = null
+                snackbar.showSnackbar(done.notice ?: resources.getString(R.string.kt_saved))
+                if (done.closeAfter) {
+                    TextSessionStore.remove(saved.key)
+                    activeSessionKey = null
+                    currentSession = null
+                    onExit()
+                }
+            }.onFailure { err ->
+                if (!mine) return@onFailure
+                val msg = err.message.orEmpty()
+                if (msg.contains("password", ignoreCase = true) ||
+                    msg.contains("encrypted", ignoreCase = true)
+                ) {
+                    pendingCloseAfterSave = done.closeAfter
+                    passwordError = if (done.fromPasswordPrompt || msg.contains("incorrect", ignoreCase = true) || msg.contains("wrong", ignoreCase = true)) {
+                        resources.getString(R.string.kt_password_incorrect)
+                    } else {
+                        null
+                    }
+                    pendingPasswordAction = saved.source to PendingPasswordAction.SAVE
+                } else {
+                    snackbar.showSnackbar(resources.getString(R.string.kt_save_failed, msg.ifBlank { "Error" }))
+                }
+            }
         }
     }
 
@@ -509,96 +578,26 @@ fun KArchiverTextScreen(
             showSaveAsDialog = true
             return
         }
-        if (!TextSessionStore.tryBeginSave(s.key, s.baseline)) {
+        if (saving) return
+        val outText = if (s.lineEnding == LineEnding.CRLF) {
+            s.text.replace("\n", "\r\n")
+        } else {
+            s.text
+        }
+        val started = viewModel.saveOperation.start(
+            backend = b,
+            session = s,
+            bytes = encodeTextWithBom(outText, s.charsetName, s.hasBom),
+            password = TextSessionStore.passwordCopy(s.key),
+            closeAfter = closeAfter,
+            fromPasswordPrompt = fromPasswordPrompt,
+            onArchiveSaved = { viewModel.archiveSaved = true }
+        )
+        if (!started) {
             scope.launch {
                 snackbar.showSnackbar(
                     resources.getString(R.string.kt_save_failed, resources.getString(R.string.kt_save_stale_view))
                 )
-            }
-            return
-        }
-        saving = true
-        scope.launch {
-            var saved = false
-            // Cleared only when the backend returned a failure; a save interrupted before the
-            // backend returned may have written, so every other view still moves off this baseline.
-            var mayHaveWritten = true
-            var newBaseline: Long? = null
-            val res = try {
-                val outText = if (s.lineEnding == LineEnding.CRLF) {
-                    s.text.replace("\n", "\r\n")
-                } else {
-                    s.text
-                }
-                val bytes = encodeTextWithBom(outText, s.charsetName, s.hasBom)
-                val pw = TextSessionStore.passwordCopy(s.key)
-                val result = try {
-                    // Finish the save even if this view's activity is recreated meanwhile.
-                    withContext(NonCancellable) { b.saveDocument(s.source, bytes, pw) }
-                } finally {
-                    bytes.fill(0)
-                    pw?.fill('\u0000')
-                }
-                saved = result.isSuccess
-                mayHaveWritten = saved
-                result
-            } finally {
-                newBaseline = TextSessionStore.finishSave(s.key, mayHaveWritten)
-                if (saved && newBaseline != null) {
-                    // Reaches this view even if its activity was recreated during the save.
-                    viewModel.completedSave.value = KArchiverTextViewModel.SaveCompletion(
-                        s.key,
-                        s.baseline,
-                        newBaseline!!,
-                        s.copy(
-                            baseline = newBaseline!!,
-                            originalText = s.text,
-                            originalCharsetName = s.charsetName,
-                            originalLineEnding = s.lineEnding
-                        )
-                    )
-                }
-            }
-            saving = false
-            res.onSuccess { newMode ->
-                val newModMillis = b.getSourceModifiedMillis(s.source)
-                val updated = s.copy(
-                    baseline = newBaseline ?: s.baseline,
-                    originalText = s.text,
-                    originalCharsetName = s.charsetName,
-                    originalLineEnding = s.lineEnding,
-                    hasBom = s.hasBom,
-                    accessMode = newMode,
-                    sourceModifiedMillis = newModMillis,
-                    updatedAtMillis = System.currentTimeMillis()
-                )
-                TextSessionStore.put(updated)
-                currentSession = updated
-                passwordError = null
-                if (s.source is TextDocumentSource.ArchiveEntry) {
-                    onArchiveSaved()
-                }
-                val notice = b.consumeLastSaveNotice()
-                snackbar.showSnackbar(notice ?: resources.getString(R.string.kt_saved))
-                if (closeAfter) {
-                    TextSessionStore.remove(s.key)
-                    onExit()
-                }
-            }.onFailure { err ->
-                val msg = err.message.orEmpty()
-                if (msg.contains("password", ignoreCase = true) ||
-                    msg.contains("encrypted", ignoreCase = true)
-                ) {
-                    pendingCloseAfterSave = closeAfter
-                    passwordError = if (fromPasswordPrompt || msg.contains("incorrect", ignoreCase = true) || msg.contains("wrong", ignoreCase = true)) {
-                        resources.getString(R.string.kt_password_incorrect)
-                    } else {
-                        null
-                    }
-                    pendingPasswordAction = s.source to PendingPasswordAction.SAVE
-                } else {
-                    snackbar.showSnackbar(resources.getString(R.string.kt_save_failed, msg.ifBlank { "Error" }))
-                }
             }
         }
     }
@@ -606,7 +605,8 @@ fun KArchiverTextScreen(
     fun performSaveAs(dirPath: String, fileName: String, overwrite: Boolean) {
         val s = currentSession ?: return
         val b = backend ?: return
-        saving = true
+        if (saving) return
+        savingAs = true
         scope.launch {
             val outText = if (s.lineEnding == LineEnding.CRLF) s.text.replace("\n", "\r\n") else s.text
             val bytes = encodeTextWithBom(outText, s.charsetName, s.hasBom)
@@ -615,7 +615,7 @@ fun KArchiverTextScreen(
             } finally {
                 bytes.fill(0)
             }
-            saving = false
+            savingAs = false
             res.onSuccess { local ->
                 val modMillis = b.getSourceModifiedMillis(local)
                 val updated = s.copy(
